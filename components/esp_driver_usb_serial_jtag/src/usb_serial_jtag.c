@@ -37,6 +37,8 @@ typedef struct {
 
     // RX parameters
     RingbufHandle_t rx_ring_buf;        /*!< RX ring buffer handler */
+    size_t rx_free;                     /*!< Free RX bytes excluding any ISR reservation */
+    bool rx_paused;                     /*!< OUT packet pending in hardware */
 
     // TX parameters
     RingbufHandle_t tx_ring_buf;        /*!< TX ring buffer handler */
@@ -52,10 +54,42 @@ typedef struct {
 
 static usb_serial_jtag_obj_t *p_usb_serial_jtag_obj = NULL;
 
-// Serializes driver INT_ENA read-modify-write updates across task and ISR.
+// Protects RX capacity and INT_ENA updates across tasks and the ISR.
 static portMUX_TYPE s_intr_lock = portMUX_INITIALIZER_UNLOCKED;
 
 static const char* USB_SERIAL_JTAG_TAG = "usb_serial_jtag";
+
+static void usb_serial_jtag_isr_handler_rx(usb_serial_jtag_obj_t *obj, BaseType_t *woken)
+{
+    // Reserve a whole packet before touching the FIFO. The ISR is the only
+    // producer. A reader credits space only after returning it to the ring.
+    portENTER_CRITICAL_ISR(&s_intr_lock);
+    if (obj->rx_free < USB_SER_JTAG_RX_MAX_SIZE) {
+        // Leave the raw interrupt pending and the packet in the endpoint.
+        // The host retries subsequent OUTs until the reader unmasks RX.
+        usb_serial_jtag_ll_disable_intr_mask(USB_SERIAL_JTAG_INTR_SERIAL_OUT_RECV_PKT);
+        obj->rx_paused = true;
+        portEXIT_CRITICAL_ISR(&s_intr_lock);
+        return;
+    }
+    obj->rx_free -= USB_SER_JTAG_RX_MAX_SIZE;
+    portEXIT_CRITICAL_ISR(&s_intr_lock);
+
+    usb_serial_jtag_ll_clr_intsts_mask(USB_SERIAL_JTAG_INTR_SERIAL_OUT_RECV_PKT);
+    uint8_t buf[USB_SER_JTAG_RX_MAX_SIZE];
+    size_t len = usb_serial_jtag_ll_read_rxfifo(buf, sizeof(buf));
+    BaseType_t sent = xRingbufferSendFromISR(obj->rx_ring_buf, buf, len, woken);
+    if (len < sizeof(buf) || sent != pdTRUE) {
+        portENTER_CRITICAL_ISR(&s_intr_lock);
+        obj->rx_free += sizeof(buf) - (sent == pdTRUE ? len : 0);
+        portEXIT_CRITICAL_ISR(&s_intr_lock);
+    }
+    // With the reservation, a failed enqueue indicates an accounting bug.
+    configASSERT(sent == pdTRUE);
+    if (len && obj->usj_select_notif_callback) {
+        obj->usj_select_notif_callback(sent == pdTRUE ? USJ_SELECT_READ_NOTIF : USJ_SELECT_ERROR_NOTIF, woken);
+    }
+}
 
 static void usb_serial_jtag_isr_handler_default(void *arg)
 {
@@ -177,16 +211,7 @@ static void usb_serial_jtag_isr_handler_default(void *arg)
     }
 
     if (usbjtag_intr_status & USB_SERIAL_JTAG_INTR_SERIAL_OUT_RECV_PKT) {
-        // Acknowledge interrupt
-        usb_serial_jtag_ll_clr_intsts_mask(USB_SERIAL_JTAG_INTR_SERIAL_OUT_RECV_PKT);
-        // Read RX FIFO and send available data to ringbuffer.
-        uint8_t buf[USB_SER_JTAG_RX_MAX_SIZE];
-        uint32_t rx_fifo_len = usb_serial_jtag_ll_read_rxfifo(buf, USB_SER_JTAG_RX_MAX_SIZE);
-        xRingbufferSendFromISR(p_usb_serial_jtag_obj->rx_ring_buf, buf, rx_fifo_len, &xTaskWoken);
-
-        if (p_usb_serial_jtag_obj->usj_select_notif_callback) {
-            p_usb_serial_jtag_obj->usj_select_notif_callback(USJ_SELECT_READ_NOTIF, &xTaskWoken);
-        }
+        usb_serial_jtag_isr_handler_rx(p_usb_serial_jtag_obj, &xTaskWoken);
     }
 
     if (xTaskWoken == pdTRUE) {
@@ -214,6 +239,7 @@ esp_err_t usb_serial_jtag_driver_install(usb_serial_jtag_driver_config_t *usb_se
     }
     p_usb_serial_jtag_obj->tx_stash_cnt = 0;
 
+    p_usb_serial_jtag_obj->rx_free = usb_serial_jtag_config->rx_buffer_size;
     p_usb_serial_jtag_obj->rx_ring_buf = xRingbufferCreate(usb_serial_jtag_config->rx_buffer_size, RINGBUF_TYPE_BYTEBUF);
     if (p_usb_serial_jtag_obj->rx_ring_buf == NULL) {
         ESP_LOGE(USB_SERIAL_JTAG_TAG, "ringbuffer create error");
@@ -301,7 +327,13 @@ int usb_serial_jtag_read_bytes(void* buf, uint32_t length, uint32_t ticks_to_wai
 
     memcpy((uint8_t*)buf, data, data_read_len);
     vRingbufferReturnItem(p_usb_serial_jtag_obj->rx_ring_buf, data);
-    data = NULL;
+    portENTER_CRITICAL(&s_intr_lock);
+    p_usb_serial_jtag_obj->rx_free += data_read_len;
+    if (p_usb_serial_jtag_obj->rx_paused && p_usb_serial_jtag_obj->rx_free >= USB_SER_JTAG_RX_MAX_SIZE) {
+        p_usb_serial_jtag_obj->rx_paused = false;
+        usb_serial_jtag_ll_ena_intr_mask(USB_SERIAL_JTAG_INTR_SERIAL_OUT_RECV_PKT);
+    }
+    portEXIT_CRITICAL(&s_intr_lock);
 
     return data_read_len;
 }
